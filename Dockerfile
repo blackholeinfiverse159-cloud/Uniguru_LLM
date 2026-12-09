@@ -13,24 +13,12 @@ ARG CUDA_ARCHITECTURES=89
 ARG BUILD_JOBS=2
 
 RUN apt-get update \
-    && apt-get upgrade -y \
     && apt-get install -y --no-install-recommends \
-    ca-certificates \
-    curl \
-    bash \
-    tini \
-    libgomp1 \
-    libstdc++6 \
-    libssl3 \
-    libffi8 \
-    libsqlite3-0 \
-    libbz2-1.0 \
-    liblzma5 \
-    zlib1g \
-    libreadline8 \
+    git ca-certificates build-essential ninja-build python3 python3-pip pkg-config \
     && rm -rf /var/lib/apt/lists/*
 
-RUN pip3 install --no-cache-dir "cmake>=3.28,<4"
+RUN python3 -m pip install --no-cache-dir "cmake>=3.28,<4" \
+    && cmake --version && ninja --version && git --version
 
 WORKDIR /src
 
@@ -70,7 +58,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     LD_LIBRARY_PATH="/opt/llama/bin:/usr/local/cuda/lib64" \
     NVIDIA_DRIVER_CAPABILITIES=compute,utility
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
     ca-certificates \
     curl \
     bash \
