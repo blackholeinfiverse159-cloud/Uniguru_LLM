@@ -1,17 +1,346 @@
-name: UniGuru LLM Service CI
+name: UniGuru LLM - GPU Docker CI
 
 on:
   push:
-    branches: [main]
+    branches:
+      - main
+
   pull_request:
+    branches:
+      - main
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: uniguru-llm-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  IMAGE_NAME: uniguru-llm-gpu
+  PYTHON_VERSION: "3.12"
 
 jobs:
-  test:
+
+  # ==========================================================
+  # STAGE 1: VALIDATE AND TEST SOURCE CODE
+  # ==========================================================
+
+  validate-and-test:
+    name: Validate and Test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
-      - run: python -m pip install -r requirements.txt
-      - run: python -m pytest tests/ -q
+          python-version: ${{ env.PYTHON_VERSION }}
+          cache: pip
+
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Validate Required Files
+        run: |
+          set -e
+
+          test -f Dockerfile
+          test -f requirements.txt
+          test -f inference/gateway.py
+          test -f scripts/provision_model.py
+          test -f deploy/model_release_manifest.json
+
+          echo "All required files are available."
+
+      - name: Validate Model Manifest
+        run: |
+          python -m json.tool \
+            deploy/model_release_manifest.json \
+            > /dev/null
+
+          echo "Model manifest JSON is valid."
+
+      - name: Python Syntax Validation
+        run: |
+          python -m compileall -q inference scripts tests
+
+      - name: Run Unit Tests
+        run: |
+          python -m pytest tests/ \
+            -v \
+            --tb=short \
+            --junitxml=test-results.xml
+
+      - name: Upload Test Results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uniguru-test-results
+          path: test-results.xml
+          if-no-files-found: ignore
+
+
+  # ==========================================================
+  # STAGE 2: BUILD, VALIDATE, SCAN AND PUSH
+  # ==========================================================
+
+  build-and-push:
+    name: Build, Scan and Push GPU Image
+    runs-on: ubuntu-latest
+    needs: validate-and-test
+    timeout-minutes: 120
+
+    env:
+      DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+
+    steps:
+
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      # ------------------------------------------------------
+      # FREE DISK SPACE ON GITHUB-HOSTED RUNNER
+      # ------------------------------------------------------
+
+      - name: Prepare Build Environment
+        run: |
+          echo "Disk space before cleanup:"
+          df -h
+
+          sudo rm -rf /usr/share/dotnet
+          sudo rm -rf /usr/local/lib/android
+          sudo rm -rf /opt/ghc
+          sudo rm -rf /opt/hostedtoolcache/CodeQL
+
+          sudo apt-get clean
+
+          echo "Disk space after cleanup:"
+          df -h
+
+      # ------------------------------------------------------
+      # CONFIGURE DOCKER BUILDX
+      # ------------------------------------------------------
+
+      - name: Setup Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Generate Image Tags
+        id: image
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+
+          if [ -z "$DOCKERHUB_USERNAME" ]; then
+            IMAGE="uniguru-llm-gpu"
+          else
+            IMAGE="${DOCKERHUB_USERNAME}/uniguru-llm-gpu"
+          fi
+
+          echo "name=${IMAGE}" >> "$GITHUB_OUTPUT"
+          echo "tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+
+          echo "Building ${IMAGE}:sha-${SHORT_SHA}"
+
+      # ------------------------------------------------------
+      # BUILD CUDA GPU IMAGE
+      # ------------------------------------------------------
+
+      - name: Build GPU Docker Image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64
+
+          push: false
+          load: true
+
+          tags: |
+            ${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}
+
+          build-args: |
+            CUDA_ARCHITECTURES=89
+            BUILD_JOBS=2
+
+          cache-from: type=gha,scope=uniguru-gpu
+          cache-to: type=gha,mode=max,scope=uniguru-gpu
+
+          provenance: false
+
+      # ------------------------------------------------------
+      # VALIDATE BUILT IMAGE WITHOUT GPU
+      # ------------------------------------------------------
+
+      - name: Inspect Docker Image
+        run: |
+          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
+
+          docker image inspect "$IMAGE"
+
+          docker images "$IMAGE"
+
+      - name: Validate Python Runtime
+        run: |
+          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
+
+          docker run --rm \
+            --entrypoint python \
+            "$IMAGE" \
+            --version
+
+          docker run --rm \
+            --entrypoint python \
+            "$IMAGE" \
+            -c "import fastapi, uvicorn, httpx, pydantic; print('Python dependencies OK')"
+
+      - name: Validate CUDA Inference Binary
+        run: |
+          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
+
+          docker run --rm \
+            --entrypoint /bin/bash \
+            "$IMAGE" \
+            -c '
+              set -e
+
+              test -x /opt/llama/bin/llama-server
+
+              echo "llama-server binary is available."
+
+              ls -lh /opt/llama/bin/llama-server
+
+              test -d /usr/local/cuda
+
+              echo "CUDA runtime directory is available."
+            '
+
+      - name: Validate Gateway and Entrypoint
+        run: |
+          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
+
+          docker run --rm \
+            --entrypoint /bin/bash \
+            "$IMAGE" \
+            -c '
+              set -e
+
+              test -f /app/inference/gateway.py
+              test -f /app/scripts/provision_model.py
+              test -f /app/deploy/model_release_manifest.json
+
+              test -x /usr/local/bin/uniguru-entrypoint
+
+              bash -n /usr/local/bin/uniguru-entrypoint
+
+              python -c "from inference.gateway import app; print(app.title)"
+
+              echo "Container validation passed."
+            '
+
+      - name: Validate Non-Root User
+        run: |
+          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
+
+          docker run --rm \
+            --entrypoint /bin/bash \
+            "$IMAGE" \
+            -c '
+              set -e
+
+              id
+
+              test "$(id -u)" -ne 0
+              test -w /models
+
+              echo "Non-root runtime validation passed."
+            '
+
+      # ------------------------------------------------------
+      # SECURITY SCANNING
+      # ------------------------------------------------------
+
+      - name: Scan Docker Image with Trivy
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}
+          format: table
+          output: trivy-report.txt
+          severity: HIGH,CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          timeout: 15m
+
+      - name: Upload Security Scan Report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: uniguru-security-report
+          path: trivy-report.txt
+          if-no-files-found: ignore
+
+      # ------------------------------------------------------
+      # DOCKER HUB AUTHENTICATION
+      # Only publish from main branch
+      # ------------------------------------------------------
+
+      - name: Login to Docker Hub
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      # ------------------------------------------------------
+      # PUSH VALIDATED IMAGE
+      # ------------------------------------------------------
+
+      - name: Push Docker Image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        run: |
+          set -e
+
+          IMAGE="${{ steps.image.outputs.name }}"
+          TAG="${{ steps.image.outputs.tag }}"
+
+          docker tag "${IMAGE}:${TAG}" "${IMAGE}:latest"
+
+          docker push "${IMAGE}:${TAG}"
+          docker push "${IMAGE}:latest"
+
+          echo "Docker images published successfully."
+
+      # ------------------------------------------------------
+      # BUILD SUMMARY
+      # ------------------------------------------------------
+
+      - name: Generate Build Summary
+        if: always()
+        run: |
+          IMAGE="${{ steps.image.outputs.name }}"
+          TAG="${{ steps.image.outputs.tag }}"
+
+          {
+            echo "## UniGuru LLM GPU Build"
+            echo ""
+            echo "| Parameter | Value |"
+            echo "|---|---|"
+            echo "| Image | ${IMAGE} |"
+            echo "| Image Tag | ${TAG} |"
+            echo "| Commit | ${GITHUB_SHA} |"
+            echo "| Branch | ${GITHUB_REF_NAME} |"
+            echo "| Target GPU | NVIDIA L40S |"
+            echo "| CUDA Architecture | SM 89 |"
+            echo "| Gateway Port | 8001 |"
+            echo "| Health Endpoint | /ready |"
+            echo "| Job Status | ${{ job.status }} |"
+            echo ""
+            echo "GPU inference validation is required on Yotta Shakti."
+          } >> "$GITHUB_STEP_SUMMARY"
