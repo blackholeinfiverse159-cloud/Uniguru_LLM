@@ -20,9 +20,10 @@ All gateway settings are loaded and strictly validated by `CpuInferenceConfig.fr
 
 | Variable | Required | Default | Valid Values / Range | Notes |
 |---|---|---|---|---|
-| `INFERENCE_RUNTIME_MODE` | No | `cpu` | `cpu` \| `cuda` | `cpu` skips all NVIDIA checks; `cuda` enables GPU readiness check. |
-| `INFERENCE_REQUIRE_GPU` | No | `true` if `cuda`, else `false` | `true` / `false` | When `true`, `/ready` fails (`503`) if `nvidia-smi -L` fails. |
-| `MODEL_GPU_LAYERS` | No | `99` if `cuda`, else `0` | `0..999` | Advisory layer-offload setting for CUDA deployments. |
+| `INFERENCE_RUNTIME_MODE` | No | `cuda` | `cuda` \| `cpu` \| `auto` | `cuda` (default) requires GPU unless fallback is enabled; `cpu` skips all NVIDIA checks; `auto` prefers GPU with CPU fallback. |
+| `INFERENCE_REQUIRE_GPU` | No | `true` if `cuda` without fallback, else `false` | `true` / `false` | When `true`, `/ready` fails (`503`) if `nvidia-smi -L` fails. |
+| `INFERENCE_ALLOW_CPU_FALLBACK` | No | `true` if `auto`, else `false` | `true` / `false` | When `true` and GPU is unavailable, reports `effective_runtime: "cpu"` and `gpu_fallback_used: true`. |
+| `MODEL_GPU_LAYERS` | No | `99` if `cuda`/`auto`, else `0` | `-1..999` | GPU offload layer count passed to `llama-server --n-gpu-layers` (`-1` = auto-all). |
 
 ---
 

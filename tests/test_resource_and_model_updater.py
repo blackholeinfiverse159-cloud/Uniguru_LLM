@@ -348,7 +348,7 @@ def test_channel_pointer_discovery_and_immutable_sha_pinning(tmp_path):
 
 def test_rollback_failure_marks_gateway_degraded(tmp_path):
     from fastapi.testclient import TestClient
-    from inference.cpu_gateway import create_gateway_app
+    from inference.gateway import create_gateway_app
     from inference.resource_monitor import ResourceSnapshot
 
     cfg = _make_config(tmp_path)
@@ -494,7 +494,7 @@ def test_channel_pointer_url_rejection_and_manifest_consistency(tmp_path):
 
 def test_gateway_readiness_requires_loaded_model_not_just_health_200(tmp_path):
     from fastapi.testclient import TestClient
-    from inference.cpu_gateway import create_gateway_app
+    from inference.gateway import create_gateway_app
     from inference.resource_monitor import ResourceSnapshot
 
     cfg = _make_config(tmp_path)
@@ -550,7 +550,7 @@ def test_gateway_readiness_requires_loaded_model_not_just_health_200(tmp_path):
 
 def test_resource_monitor_failure_fails_closed(tmp_path):
     from fastapi.testclient import TestClient
-    from inference.cpu_gateway import create_gateway_app
+    from inference.gateway import create_gateway_app
 
     cfg = _make_config(tmp_path)
     model_file = Path(cfg.model_path)

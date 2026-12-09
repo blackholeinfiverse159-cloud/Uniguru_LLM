@@ -6,7 +6,7 @@
 
 ## A. Deployment Objective
 
-Deploy the independent Python inference service (`inference.cpu_gateway:app` + `llama.cpp` `llama-server`) on **Shakti Studio BYOC** targeting **1 × NVIDIA L40S (48 GB VRAM)**, serving the existing `uniguru-qwen2.5-7b-edu` (`production-v002`, GGUF `Q4_K_M`) release over an authenticated HTTP endpoint.
+Deploy the independent Python inference service (`inference.gateway:app` + `llama.cpp` `llama-server`) on **Shakti Studio BYOC** targeting **1 × NVIDIA L40S (48 GB VRAM)**, serving the existing `uniguru-qwen2.5-7b-edu` (`production-v002`, GGUF `Q4_K_M`) release over an authenticated HTTP endpoint.
 
 ---
 
@@ -22,18 +22,19 @@ Deploy the independent Python inference service (`inference.cpu_gateway:app` + `
 | **External Endpoint & TLS** | HTTPS/TLS termination in front of `:8001` (for `bhiv-uniguru` `QWEN_GATEWAY_BASE_URL`); must preserve `Authorization: Bearer ...` headers and disable buffering for SSE streaming. | `DEVOPS CONFIRMATION REQUIRED` |
 | **API Key Management** | Inject `INFERENCE_GATEWAY_API_KEY` via secret store (`INFERENCE_AUTH_REQUIRED=true`). Never bake keys into images or logs. | `DEVOPS CONFIRMATION REQUIRED` |
 | **Health & Readiness Probes** | Liveness: `GET /health` (`200`). Readiness: `GET /ready` (`200` when ready, `503` otherwise). | Verified in code |
-| **Shutdown & Restart** | Send `SIGTERM` to `uvicorn` (`inference.cpu_gateway:app`); lifespan exit calls `scheduler.pause_and_drain(timeout=15.0)` before closing `httpx.AsyncClient`. | Verified in code |
+| **Shutdown & Restart** | Send `SIGTERM` to `uvicorn` (`inference.gateway:app`); lifespan exit calls `scheduler.pause_and_drain(timeout=15.0)` before closing `httpx.AsyncClient`. | Verified in code |
 | **Logs & Monitoring** | Collect stdout/stderr logs (`uniguru.inference.*`) and optionally poll `GET /metrics` (Bearer-authenticated). Gateway logs never emit prompts or API keys. | Verified in code |
 
 ---
 
 ## C. Runtime Architecture
 
-- **Gateway Process:** `python -m uvicorn inference.cpu_gateway:app --host 0.0.0.0 --port 8001 --workers 1` (`--workers 1` is required so the in-process `BoundedInferenceScheduler` FIFO queue and `ModelUpdater` state remain coherent).
+- **Gateway Process:** `python -m uvicorn inference.gateway:app --host 0.0.0.0 --port 8001 --workers 1` (`--workers 1` is required so the in-process `BoundedInferenceScheduler` FIFO queue and `ModelUpdater` state remain coherent).
 - **Upstream `llama-server`:** Runs alongside or in a peer container on `LLAMA_SERVER_URL`, exposing `/health`, `/v1/models`, and `/v1/chat/completions`.
 - **CPU vs. CUDA Selection:**
-  - `INFERENCE_RUNTIME_MODE=cpu`: Default mode. Skips all NVIDIA checks (`gpu_available: null` on `/health`).
-  - `INFERENCE_RUNTIME_MODE=cuda`: Defaults `INFERENCE_REQUIRE_GPU=true` and `MODEL_GPU_LAYERS=99`. `/ready` returns `503` if `nvidia-smi -L` fails.
+  - `INFERENCE_RUNTIME_MODE=cuda` (default): Requires GPU (`INFERENCE_REQUIRE_GPU=true`, `MODEL_GPU_LAYERS=99`). `/ready` returns `503` if `nvidia-smi -L` fails.
+  - `INFERENCE_RUNTIME_MODE=auto` (or `INFERENCE_ALLOW_CPU_FALLBACK=true`): Prefers CUDA, falls back to CPU if GPU is unavailable, and explicitly reports `effective_runtime: "cpu"` and `gpu_fallback_used: true`.
+  - `INFERENCE_RUNTIME_MODE=cpu`: Explicit CPU mode. Skips all NVIDIA checks (`gpu_available: null` on `/health`).
 - **Engine Recommendation:** Retain `qwen25_multidomain_v002_q4_k_m.gguf` and `llama.cpp` (`llama-server`) with CUDA offload rather than switching engines or re-quantizing.
 
 ---

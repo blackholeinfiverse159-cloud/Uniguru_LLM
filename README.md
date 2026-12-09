@@ -12,7 +12,7 @@ UniGuru LLM is the standalone Python inference gateway and model-lifecycle servi
 UniGuru Application (bhiv-uniguru) / External Backends
   └─► SharedLLMClient (server-side only)
         └─► HTTP + Bearer Auth (INFERENCE_GATEWAY_API_KEY)
-              └─► UniGuru LLM FastAPI Gateway (inference.cpu_gateway:app, :8001)
+              └─► UniGuru LLM FastAPI Gateway (inference.gateway:app, :8001)
                     └─► BoundedInferenceScheduler (FIFO queue, concurrency gate)
                           └─► llama.cpp (llama-server, :8080)
                                 └─► Qwen 2.5 7B Instruct Fine-Tuned GGUF (Q4_K_M)
@@ -46,12 +46,12 @@ Verified from [deploy/model_release_manifest.json](deploy/model_release_manifest
 
 | Path | Responsibility |
 |---|---|
-| `inference/cpu_gateway.py` | **Canonical FastAPI gateway** (`/health`, `/ready`, `/v1/models`, `/v1/chat/completions`, `/generate`, `/metrics`, `/admin/model-update/*`), Bearer auth, `BoundedInferenceScheduler`, SSE streaming, and graceful lifespan drain. |
+| `inference/gateway.py` | **Canonical FastAPI gateway** (`/health`, `/ready`, `/v1/models`, `/v1/chat/completions`, `/generate`, `/metrics`, `/admin/model-update/*`), Bearer auth, `BoundedInferenceScheduler`, SSE streaming, and graceful lifespan drain. |
 | `inference/gateway_config.py` | Strictly validated `CpuInferenceConfig.from_env()` loader for CPU/CUDA runtime modes, timeouts, queue bounds, and HF updater settings. |
 | `inference/model_updater.py` | Automated Hugging Face release resolver, SHA-256/GGUF validator, single-instance drain/swap/smoke-test activator, and rollback manager. |
 | `inference/resource_monitor.py` | Host/cgroup v1/v2 memory, swap, CPU quota, PSI, and disk probes for memory-pressure backpressure and thread clamping. |
 | `inference/llama_controller.py` | Narrowly-scoped restart controller helper (`LLAMA_CONTAINER_NAME` allowlist). |
-| `inference/serve_local_llm.py`, `llm_inference.py`, `compare_models.py` | Legacy local PyTorch/Transformers utilities (not used by the canonical `cpu_gateway` + `llama-server` serving path). |
+| `inference/serve_local_llm.py`, `llm_inference.py`, `compare_models.py` | Legacy local PyTorch/Transformers utilities (not used by the canonical `gateway` + `llama-server` serving path). |
 | `deploy/model_release_manifest.json` | Approved production model release manifest and SHA-256 checksum. |
 | `scripts/provision_model.py` | CLI tool to download, verify SHA-256 + GGUF header, atomically activate `/models/active/model.gguf`, and roll back releases. |
 | `tests/` | Unit and integration tests (`test_runtime_readiness_and_shutdown.py`, `test_resource_and_model_updater.py`, `test_provision_vm_model.py`). |
@@ -63,7 +63,7 @@ Verified from [deploy/model_release_manifest.json](deploy/model_release_manifest
 
 ```mermaid
 flowchart LR
-    Client["Application Backend (SharedLLMClient)"] -->|POST /v1/chat/completions + Bearer| GW["FastAPI Gateway (inference.cpu_gateway:app :8001)"]
+    Client["Application Backend (SharedLLMClient)"] -->|POST /v1/chat/completions + Bearer| GW["FastAPI Gateway (inference.gateway:app :8001)"]
     GW --> Auth["_verify_bearer_auth (hmac.compare_digest)"]
     Auth --> Res["resource_monitor + ModelUpdater"]
     Res --> Sched["BoundedInferenceScheduler (FIFO Queue)"]
@@ -73,7 +73,7 @@ flowchart LR
 ```
 
 - **Authentication:** Constant-time `hmac.compare_digest` Bearer check (`INFERENCE_GATEWAY_API_KEY`) when `INFERENCE_AUTH_REQUIRED=true`.
-- **Runtime Selection:** `INFERENCE_RUNTIME_MODE=cpu` (default) skips all NVIDIA checks (`gpu_available: null`). `INFERENCE_RUNTIME_MODE=cuda` sets `INFERENCE_REQUIRE_GPU=true` and `MODEL_GPU_LAYERS=99` by default, requiring `nvidia-smi -L` on `/ready`.
+- **Runtime Selection:** `INFERENCE_RUNTIME_MODE=cuda` (default) requires `nvidia-smi -L` on `/ready` (`INFERENCE_REQUIRE_GPU=true`, `MODEL_GPU_LAYERS=99`) and fails clearly with `503` if GPU is unavailable. Setting `INFERENCE_ALLOW_CPU_FALLBACK=true` (or `INFERENCE_RUNTIME_MODE=auto`) permits explicit CPU fallback and reports `effective_runtime: "cpu"` and `gpu_fallback_used: true`. `INFERENCE_RUNTIME_MODE=cpu` skips all NVIDIA checks (`gpu_available: null`).
 - **Resource Monitoring:** Fails closed (`503`) if free/available memory drops below `INFERENCE_MIN_AVAILABLE_MEMORY_MB` (`2048 MB` default) or PSI/memory pressure is critical.
 
 ---
@@ -82,7 +82,7 @@ flowchart LR
 
 1. **Provisioning (Explicit Command):** Run `scripts/provision_model.py` to read `deploy/model_release_manifest.json`, download `qwen25_multidomain_v002_q4_k_m.gguf` from Hugging Face, verify exact byte size + SHA-256 + `GGUF` magic header, and atomically update `<models-root>/active/model.gguf`. *(Automatic HF background updates in `ModelUpdater` are controlled by `MODEL_UPDATE_ENABLED` and `HF_MODEL_REPOSITORY`.)*
 2. **Runtime Startup (`llama-server`):** DevOps's runtime launches `llama-server` pointing at `/models/active/model.gguf` on `LLAMA_SERVER_URL` (default `http://127.0.0.1:8080`).
-3. **Gateway Startup (`uvicorn`):** `inference.cpu_gateway:app` initializes `httpx.AsyncClient` and probes `llama-server` `/health` + `/v1/models` on `/ready`.
+3. **Gateway Startup (`uvicorn`):** `inference.gateway:app` initializes `httpx.AsyncClient` and probes `llama-server` `/health` + `/v1/models` on `/ready`.
 4. **Serving & Graceful Shutdown:** Requests pass auth, memory probe, and `BoundedInferenceScheduler`. On shutdown (`SIGTERM`), lifespan exit calls `await scheduler.pause_and_drain(timeout=15.0)` before closing the upstream client.
 
 ---
@@ -99,7 +99,7 @@ Base URL (default host/port): `http://<GATEWAY_HOST>:8001`
 | `POST /v1/chat/completions` | Bearer | OpenAI-compatible chat completions (`model`, `messages`, `max_tokens`/`max_new_tokens`, `temperature`, `top_p`, `stream` SSE). | `200`, `401`, `413`, `422`, `429`, `499`, `502`, `503`, `504` |
 | `POST /generate` | Bearer | Legacy compatibility wrapper returning `{"answer", "response", "model"}` (or SSE if `stream=true`). | `200`, `400`, `401`, `413`, `429`, `502`, `503`, `504` |
 
-### Constraints & Defaults (`gateway_config.py` / `cpu_gateway.py`)
+### Constraints & Defaults (`gateway_config.py` / `gateway.py`)
 - **Max Request Body:** `262,144` bytes (`INFERENCE_MAX_REQUEST_BYTES`, returns `HTTP 413`).
 - **Max Messages:** `64` messages; `content` max `120,000` chars.
 - **Max Output Tokens:** Clamped to `min(requested, MODEL_MAX_GENERATION_TOKENS)` (default `1024`, max `8192`).
@@ -149,7 +149,7 @@ pip install -r requirements.txt
 python -m pytest tests/ -q
 
 # Verify gateway import
-python -c "from inference.cpu_gateway import app; print(app.title)"
+python -c "from inference.gateway import app; print(app.title)"
 
 # Provision model to a local directory (requires network + HF repo access)
 python scripts/provision_model.py \
@@ -159,5 +159,5 @@ python scripts/provision_model.py \
 # Start gateway locally (requires llama-server running on LLAMA_SERVER_URL)
 export INFERENCE_GATEWAY_API_KEY="local-dev-key"
 export UNIGURU_GGUF_MODEL_PATH="./models/active/model.gguf"
-python -m uvicorn inference.cpu_gateway:app --host 127.0.0.1 --port 8001 --workers 1
+python -m uvicorn inference.gateway:app --host 127.0.0.1 --port 8001 --workers 1
 ```

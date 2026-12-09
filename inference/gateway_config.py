@@ -103,10 +103,11 @@ class CpuInferenceConfig:
     hf_model_revision: str
     hf_token: str
 
-    # Runtime-specific CPU / CUDA configuration
-    runtime_mode: str = "cpu"
-    require_gpu: bool = False
-    gpu_layers: int = 0
+    # Runtime-specific CPU / CUDA configuration (GPU-first default)
+    runtime_mode: str = "cuda"
+    require_gpu: bool = True
+    allow_cpu_fallback: bool = False
+    gpu_layers: int = 99
 
     @classmethod
     def from_env(cls) -> "CpuInferenceConfig":
@@ -135,11 +136,22 @@ class CpuInferenceConfig:
         if quant not in {"Q4_K_M", "Q5_K_M", "Q8_0"}:
             raise ValueError(f"Unsupported MODEL_QUANTIZATION={quant!r}")
 
-        runtime_mode = (_first_env("INFERENCE_RUNTIME_MODE") or "cpu").lower()
-        if runtime_mode not in {"cpu", "cuda"}:
-            raise ValueError(f"Unsupported INFERENCE_RUNTIME_MODE={runtime_mode!r}; expected 'cpu' or 'cuda'")
-        require_gpu = _strict_bool(("INFERENCE_REQUIRE_GPU",), runtime_mode == "cuda")
-        gpu_layers = _strict_int(("MODEL_GPU_LAYERS",), 99 if runtime_mode == "cuda" else 0, 0, 999)
+        runtime_mode = (_first_env("INFERENCE_RUNTIME_MODE") or "cuda").lower()
+        if runtime_mode not in {"cpu", "cuda", "auto"}:
+            raise ValueError(
+                f"Unsupported INFERENCE_RUNTIME_MODE={runtime_mode!r}; expected 'cuda', 'cpu', or 'auto'"
+            )
+        allow_cpu_fallback = _strict_bool(("INFERENCE_ALLOW_CPU_FALLBACK",), runtime_mode == "auto")
+        require_gpu = _strict_bool(
+            ("INFERENCE_REQUIRE_GPU",),
+            runtime_mode == "cuda" and not allow_cpu_fallback,
+        )
+        gpu_layers = _strict_int(
+            ("MODEL_GPU_LAYERS",),
+            99 if runtime_mode in {"cuda", "auto"} else 0,
+            -1,
+            999,
+        )
 
         return cls(
             inference_backend=backend,
@@ -176,6 +188,7 @@ class CpuInferenceConfig:
             min_available_memory_mb=_strict_int(("INFERENCE_MIN_AVAILABLE_MEMORY_MB",), 2048, 256, 65536),
             runtime_mode=runtime_mode,
             require_gpu=require_gpu,
+            allow_cpu_fallback=allow_cpu_fallback,
             gpu_layers=gpu_layers,
             model_update_enabled=_strict_bool(("MODEL_UPDATE_ENABLED",), True),
             model_update_interval_hours=_strict_float(("MODEL_UPDATE_INTERVAL_HOURS",), 24.0, 0.01, 720.0),
@@ -192,3 +205,26 @@ class CpuInferenceConfig:
             hf_model_revision=_first_env("HF_MODEL_REVISION") or "",
             hf_token=_first_env("HF_TOKEN") or "",
         )
+
+
+def build_llama_server_args(cfg: CpuInferenceConfig, *, use_gpu: Optional[bool] = None) -> list[str]:
+    """Build canonical llama-server CLI arguments reflecting CPU or CUDA GPU offloading."""
+    gpu_active = (cfg.runtime_mode in {"cuda", "auto"} and cfg.gpu_layers != 0) if use_gpu is None else bool(use_gpu)
+    args = [
+        "--model",
+        cfg.model_path,
+        "--host",
+        "0.0.0.0",
+        "--port",
+        "8080",
+        "--threads",
+        str(cfg.cpu_threads),
+        "--parallel",
+        str(cfg.parallel_slots),
+        "--ctx-size",
+        str(cfg.context_length),
+        "--jinja",
+        "--cont-batching",
+    ]
+    args.extend(["--n-gpu-layers", str(cfg.gpu_layers) if gpu_active else "0"])
+    return args

@@ -8,7 +8,7 @@
 - **Our Deliverable:** The independently maintained Python FastAPI inference service (`inference/`), model provisioning/checksum verification (`scripts/provision_model.py`, `deploy/model_release_manifest.json`), runtime-specific CPU/CUDA readiness logic, and its documented HTTP API contract.
 
 ## API Contract
-- **Entrypoint:** `uvicorn inference.cpu_gateway:app --host 0.0.0.0 --port 8001 --workers 1`
+- **Entrypoint:** `uvicorn inference.gateway:app --host 0.0.0.0 --port 8001 --workers 1`
 - **Authentication:** `Authorization: Bearer <INFERENCE_GATEWAY_API_KEY>` (`hmac.compare_digest()`) on `/v1/models`, `/v1/chat/completions`, `/generate`, `/metrics`, `/admin/*`.
 - **Endpoints:** `GET /health`, `GET /ready`, `GET /v1/models`, `POST /v1/chat/completions` (JSON + SSE `stream=true`), `POST /generate`.
 

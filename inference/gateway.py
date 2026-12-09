@@ -1,5 +1,5 @@
 """
-UniGuru Internal CPU Inference Gateway for llama.cpp (`llama-server`).
+UniGuru Inference Gateway for llama.cpp (`llama-server`).
 
 Provides:
 - Bounded FIFO request queueing with conservative single-generation default (1).
@@ -33,7 +33,7 @@ from inference.gateway_config import CpuInferenceConfig
 from inference.model_updater import ModelUpdater
 from inference.resource_monitor import clamp_inference_threads, collect_resource_snapshot
 
-logger = logging.getLogger("uniguru.inference.cpu_gateway")
+logger = logging.getLogger("uniguru.inference.gateway")
 
 
 class ChatMessage(BaseModel):
@@ -165,7 +165,7 @@ def _verify_bearer_auth(request: Request, config: CpuInferenceConfig) -> None:
 
 
 def _default_gpu_probe() -> bool:
-    """Check GPU availability via nvidia-smi only when CUDA runtime mode requires it."""
+    """Check GPU availability via nvidia-smi when CUDA/auto runtime mode probes for GPU."""
     if not shutil.which("nvidia-smi"):
         return False
     try:
@@ -173,6 +173,18 @@ def _default_gpu_probe() -> bool:
         return proc.returncode == 0 and bool((proc.stdout or "").strip())
     except Exception:
         return False
+
+
+def _evaluate_runtime(cfg: CpuInferenceConfig, gpu_probe_fn: Any = None) -> tuple[str, Optional[bool], bool]:
+    """Return (effective_runtime, gpu_available, gpu_fallback_used) without masking GPU failures."""
+    if cfg.runtime_mode == "cpu":
+        return "cpu", None, False
+    gpu_available = bool((gpu_probe_fn or _default_gpu_probe)())
+    if gpu_available:
+        return "cuda", True, False
+    if cfg.allow_cpu_fallback and not cfg.require_gpu:
+        return "cpu", False, True
+    return "cuda", False, False
 
 
 def create_gateway_app(
@@ -335,8 +347,8 @@ def create_gateway_app(
             await client.aclose()
 
     gateway_app = FastAPI(
-        title="UniGuru CPU Inference Gateway",
-        description="Bounded-concurrency internal gateway for llama.cpp (llama-server) with HF auto-updater.",
+        title="UniGuru Inference Gateway",
+        description="Bounded-concurrency inference gateway for llama.cpp (llama-server) with HF auto-updater.",
         lifespan=lifespan,
     )
     gateway_app.state.config = cfg
@@ -400,9 +412,8 @@ def create_gateway_app(
                 controller_reachable = cr.status_code == 200
             except Exception:
                 controller_reachable = False
-        gpu_available: Optional[bool] = None
-        if cfg.runtime_mode == "cuda" and cfg.require_gpu:
-            gpu_available = bool((gpu_probe_fn or _default_gpu_probe)())
+        effective_runtime, gpu_available, gpu_fallback_used = _evaluate_runtime(cfg, gpu_probe_fn)
+        gpu_blocked = (effective_runtime == "cuda" and cfg.require_gpu and gpu_available is False)
         inference_ready = (
             model_exists
             and llama_running
@@ -410,12 +421,16 @@ def create_gateway_app(
             and not snap.memory_pressure_critical
             and not scheduler.is_draining
             and not updater.is_degraded
-            and (gpu_available is not False)
+            and not gpu_blocked
         )
         return {
-            "status": "degraded" if updater.is_degraded else "ok",
-            "runtime_mode": cfg.runtime_mode,
+            "status": "degraded" if (updater.is_degraded or gpu_blocked) else "ok",
+            "configured_runtime": cfg.runtime_mode,
+            "runtime_mode": effective_runtime,
+            "effective_runtime": effective_runtime,
             "gpu_available": gpu_available,
+            "gpu_fallback_used": gpu_fallback_used,
+            "gpu_layers": cfg.gpu_layers if effective_runtime == "cuda" else 0,
             "gateway_healthy": True,
             "controller_reachable": controller_reachable,
             "llama_server_running": llama_running,
@@ -444,11 +459,15 @@ def create_gateway_app(
         snap = probe_fn()
         if snap.memory_pressure_critical:
             raise HTTPException(status_code=503, detail=f"Memory pressure critical: {snap.pressure_reason}")
-        gpu_available: Optional[bool] = None
-        if cfg.runtime_mode == "cuda" and cfg.require_gpu:
-            gpu_available = bool((gpu_probe_fn or _default_gpu_probe)())
-            if not gpu_available:
-                raise HTTPException(status_code=503, detail="CUDA GPU is required but unavailable.")
+        effective_runtime, gpu_available, gpu_fallback_used = _evaluate_runtime(cfg, gpu_probe_fn)
+        if effective_runtime == "cuda" and cfg.require_gpu and not gpu_available:
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "CUDA GPU is required (INFERENCE_RUNTIME_MODE=cuda) but unavailable; "
+                    "ensure NVIDIA driver/GPU is accessible or set INFERENCE_RUNTIME_MODE=cpu / INFERENCE_ALLOW_CPU_FALLBACK=true."
+                ),
+            )
         client: httpx.AsyncClient = request.app.state.http_client
         llama_running, model_loaded = await _probe_llama_state(client)
         if not llama_running:
@@ -457,6 +476,12 @@ def create_gateway_app(
             raise HTTPException(status_code=503, detail="Upstream llama-server has not loaded a model.")
         return {
             "status": "ready",
+            "configured_runtime": cfg.runtime_mode,
+            "runtime_mode": effective_runtime,
+            "effective_runtime": effective_runtime,
+            "gpu_available": gpu_available,
+            "gpu_fallback_used": gpu_fallback_used,
+            "gpu_layers": cfg.gpu_layers if effective_runtime == "cuda" else 0,
             "inference_ready": True,
             "model_loaded": True,
             "active_generations": scheduler.active_generations,
