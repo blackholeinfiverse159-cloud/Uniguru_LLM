@@ -220,7 +220,7 @@ jobs:
       # ------------------------------------------------------
 
       - name: Generate Readable Security Report
-        if: always()
+        if: always() && steps.trivy.outcome == 'success'
         run: |
           python - <<'PY'
           import json
