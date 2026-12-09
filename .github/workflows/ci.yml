@@ -2,30 +2,25 @@ name: UniGuru LLM - GPU Docker CI
 
 on:
   push:
-    branches:
-      - main
-
+    branches: [main]
   pull_request:
-    branches:
-      - main
-
+    branches: [main]
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: uniguru-llm-${{ github.ref }}
+  group: uniguru-gpu-${{ github.ref }}
   cancel-in-progress: true
 
 env:
-  IMAGE_NAME: uniguru-llm-gpu
   PYTHON_VERSION: "3.12"
 
 jobs:
 
   # ==========================================================
-  # STAGE 1: VALIDATE AND TEST SOURCE CODE
+  # VALIDATE AND TEST
   # ==========================================================
 
   validate-and-test:
@@ -34,8 +29,7 @@ jobs:
     timeout-minutes: 15
 
     steps:
-
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Setup Python
@@ -49,7 +43,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install -r requirements.txt
 
-      - name: Validate Required Files
+      - name: Validate Repository
         run: |
           set -e
 
@@ -59,28 +53,19 @@ jobs:
           test -f scripts/provision_model.py
           test -f deploy/model_release_manifest.json
 
-          echo "All required files are available."
-
-      - name: Validate Model Manifest
-        run: |
           python -m json.tool \
-            deploy/model_release_manifest.json \
-            > /dev/null
+            deploy/model_release_manifest.json > /dev/null
 
-          echo "Model manifest JSON is valid."
-
-      - name: Python Syntax Validation
-        run: |
           python -m compileall -q inference scripts tests
 
-      - name: Run Unit Tests
+      - name: Run Tests
         run: |
           python -m pytest tests/ \
             -v \
             --tb=short \
             --junitxml=test-results.xml
 
-      - name: Upload Test Results
+      - name: Upload Test Report
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -90,7 +75,7 @@ jobs:
 
 
   # ==========================================================
-  # STAGE 2: BUILD, VALIDATE, SCAN AND PUSH
+  # BUILD, VALIDATE, SCAN AND PUBLISH
   # ==========================================================
 
   build-and-push:
@@ -103,17 +88,15 @@ jobs:
       DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
 
     steps:
-
-      - name: Checkout Repository
+      - name: Checkout
         uses: actions/checkout@v4
 
       # ------------------------------------------------------
-      # FREE DISK SPACE ON GITHUB-HOSTED RUNNER
+      # PREPARE RUNNER
       # ------------------------------------------------------
 
-      - name: Prepare Build Environment
+      - name: Free Runner Disk Space
         run: |
-          echo "Disk space before cleanup:"
           df -h
 
           sudo rm -rf /usr/share/dotnet
@@ -123,12 +106,7 @@ jobs:
 
           sudo apt-get clean
 
-          echo "Disk space after cleanup:"
           df -h
-
-      # ------------------------------------------------------
-      # CONFIGURE DOCKER BUILDX
-      # ------------------------------------------------------
 
       - name: Setup Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -147,10 +125,8 @@ jobs:
           echo "name=${IMAGE}" >> "$GITHUB_OUTPUT"
           echo "tag=sha-${SHORT_SHA}" >> "$GITHUB_OUTPUT"
 
-          echo "Building ${IMAGE}:sha-${SHORT_SHA}"
-
       # ------------------------------------------------------
-      # BUILD CUDA GPU IMAGE
+      # BUILD IMAGE
       # ------------------------------------------------------
 
       - name: Build GPU Docker Image
@@ -159,7 +135,6 @@ jobs:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-
           push: false
           load: true
 
@@ -176,34 +151,23 @@ jobs:
           provenance: false
 
       # ------------------------------------------------------
-      # VALIDATE BUILT IMAGE WITHOUT GPU
+      # VALIDATE IMAGE
       # ------------------------------------------------------
 
-      - name: Inspect Docker Image
+      - name: Validate Docker Image
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}
         run: |
-          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
+          set -e
 
           docker image inspect "$IMAGE"
 
           docker images "$IMAGE"
 
-      - name: Validate Python Runtime
-        run: |
-          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
-
           docker run --rm \
             --entrypoint python \
             "$IMAGE" \
             --version
-
-          docker run --rm \
-            --entrypoint python \
-            "$IMAGE" \
-            -c "import fastapi, uvicorn, httpx, pydantic; print('Python dependencies OK')"
-
-      - name: Validate CUDA Inference Binary
-        run: |
-          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
 
           docker run --rm \
             --entrypoint /bin/bash \
@@ -212,25 +176,7 @@ jobs:
               set -e
 
               test -x /opt/llama/bin/llama-server
-
-              echo "llama-server binary is available."
-
-              ls -lh /opt/llama/bin/llama-server
-
               test -d /usr/local/cuda
-
-              echo "CUDA runtime directory is available."
-            '
-
-      - name: Validate Gateway and Entrypoint
-        run: |
-          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
-
-          docker run --rm \
-            --entrypoint /bin/bash \
-            "$IMAGE" \
-            -c '
-              set -e
 
               test -f /app/inference/gateway.py
               test -f /app/scripts/provision_model.py
@@ -240,109 +186,237 @@ jobs:
 
               bash -n /usr/local/bin/uniguru-entrypoint
 
+              python -c "import fastapi, uvicorn, httpx, pydantic"
+
               python -c "from inference.gateway import app; print(app.title)"
-
-              echo "Container validation passed."
-            '
-
-      - name: Validate Non-Root User
-        run: |
-          IMAGE="${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}"
-
-          docker run --rm \
-            --entrypoint /bin/bash \
-            "$IMAGE" \
-            -c '
-              set -e
-
-              id
 
               test "$(id -u)" -ne 0
               test -w /models
 
-              echo "Non-root runtime validation passed."
+              echo "All container checks passed."
             '
 
       # ------------------------------------------------------
-      # SECURITY SCANNING
+      # SECURITY SCAN - GENERATE COMPLETE REPORT
       # ------------------------------------------------------
 
-      - name: Scan Docker Image with Trivy
+      - name: Generate Trivy Security Report
+        id: trivy
         uses: aquasecurity/trivy-action@v0.36.0
         with:
           version: 'v0.77.0'
           scan-type: image
           image-ref: ${{ steps.image.outputs.name }}:${{ steps.image.outputs.tag }}
-          format: table
-          output: trivy-report.txt
+          format: json
+          output: trivy-report.json
+          scanners: vuln,secret
           severity: HIGH,CRITICAL
-          ignore-unfixed: true
-          exit-code: "1"
-          timeout: 15m
-          
-      - name: Upload Security Scan Report
+          ignore-unfixed: false
+          exit-code: "0"
+          timeout: 20m
+
+      # ------------------------------------------------------
+      # DISPLAY SECURITY FINDINGS
+      # ------------------------------------------------------
+
+      - name: Generate Readable Security Report
+        if: always()
+        run: |
+          python - <<'PY'
+          import json
+          from pathlib import Path
+
+          report = Path("trivy-report.json")
+
+          if not report.exists():
+              print("Trivy report unavailable.")
+              raise SystemExit(1)
+
+          data = json.loads(report.read_text())
+
+          lines = ["UNIGURU LLM SECURITY REPORT", "=" * 60]
+
+          high = 0
+          critical = 0
+          secrets = 0
+
+          for result in data.get("Results", []):
+
+              target = result.get("Target", "Unknown")
+
+              for vuln in result.get("Vulnerabilities") or []:
+
+                  severity = vuln.get("Severity", "")
+
+                  if severity == "HIGH":
+                      high += 1
+
+                  if severity == "CRITICAL":
+                      critical += 1
+
+                  lines.extend([
+                      "",
+                      f"Target: {target}",
+                      f"Package: {vuln.get('PkgName')}",
+                      f"CVE: {vuln.get('VulnerabilityID')}",
+                      f"Severity: {severity}",
+                      f"Installed: {vuln.get('InstalledVersion')}",
+                      f"Fixed: {vuln.get('FixedVersion') or 'Not available'}",
+                  ])
+
+              for secret in result.get("Secrets") or []:
+                  secrets += 1
+
+                  lines.extend([
+                      "",
+                      f"Secret finding: {target}",
+                      f"Rule: {secret.get('RuleID')}",
+                      f"Severity: {secret.get('Severity')}",
+                  ])
+
+          lines.extend([
+              "",
+              "=" * 60,
+              f"HIGH vulnerabilities: {high}",
+              f"CRITICAL vulnerabilities: {critical}",
+              f"Secret findings: {secrets}",
+          ])
+
+          output = "\n".join(lines)
+
+          print(output)
+
+          Path("trivy-report.txt").write_text(output)
+          PY
+
+      - name: Upload Security Reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: uniguru-security-report
-          path: trivy-report.txt
-          if-no-files-found: ignore
+          path: |
+            trivy-report.json
+            trivy-report.txt
+          if-no-files-found: warn
 
       # ------------------------------------------------------
-      # DOCKER HUB AUTHENTICATION
-      # Only publish from main branch
+      # SECURITY RELEASE GATE
+      # ------------------------------------------------------
+
+      - name: Evaluate Security Policy
+        id: security
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          data = json.loads(
+              Path("trivy-report.json").read_text()
+          )
+
+          blocking = []
+          secrets = []
+
+          for result in data.get("Results", []):
+
+              for vuln in result.get("Vulnerabilities") or []:
+
+                  severity = vuln.get("Severity")
+                  fixed = vuln.get("FixedVersion")
+
+                  if severity == "CRITICAL" or (
+                      severity == "HIGH" and fixed
+                  ):
+                      blocking.append(vuln)
+
+              secrets.extend(result.get("Secrets") or [])
+
+          passed = not blocking and not secrets
+
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(
+                  f"passed={str(passed).lower()}\n"
+              )
+
+          print(f"Blocking vulnerabilities: {len(blocking)}")
+          print(f"Secret findings: {len(secrets)}")
+
+          if passed:
+              print("Security release gate passed.")
+          else:
+              print("Security release gate blocked production publishing.")
+          PY
+
+      # ------------------------------------------------------
+      # DOCKER HUB LOGIN
       # ------------------------------------------------------
 
       - name: Login to Docker Hub
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        if: |
+          github.ref == 'refs/heads/main' &&
+          github.event_name != 'pull_request' &&
+          steps.security.outputs.passed == 'true'
         uses: docker/login-action@v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       # ------------------------------------------------------
-      # PUSH VALIDATED IMAGE
+      # PUBLISH APPROVED IMAGE
       # ------------------------------------------------------
 
-      - name: Push Docker Image
-        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+      - name: Push Approved Docker Image
+        if: |
+          github.ref == 'refs/heads/main' &&
+          github.event_name != 'pull_request' &&
+          steps.security.outputs.passed == 'true'
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          TAG: ${{ steps.image.outputs.tag }}
         run: |
           set -e
-
-          IMAGE="${{ steps.image.outputs.name }}"
-          TAG="${{ steps.image.outputs.tag }}"
 
           docker tag "${IMAGE}:${TAG}" "${IMAGE}:latest"
 
           docker push "${IMAGE}:${TAG}"
           docker push "${IMAGE}:latest"
 
-          echo "Docker images published successfully."
+          echo "Docker image published successfully."
 
       # ------------------------------------------------------
-      # BUILD SUMMARY
+      # FAIL RELEASE IF SECURITY POLICY IS NOT MET
       # ------------------------------------------------------
 
-      - name: Generate Build Summary
-        if: always()
+      - name: Enforce Security Release Gate
+        if: steps.security.outputs.passed != 'true'
         run: |
-          IMAGE="${{ steps.image.outputs.name }}"
-          TAG="${{ steps.image.outputs.tag }}"
+          echo "::error::Security policy failed. Review the uploaded security report."
+          exit 1
 
+      # ------------------------------------------------------
+      # FINAL SUMMARY
+      # ------------------------------------------------------
+
+      - name: Build Summary
+        if: always()
+        env:
+          IMAGE: ${{ steps.image.outputs.name }}
+          TAG: ${{ steps.image.outputs.tag }}
+          SECURITY: ${{ steps.security.outputs.passed }}
+        run: |
           {
-            echo "## UniGuru LLM GPU Build"
+            echo "## UniGuru LLM GPU CI"
             echo ""
             echo "| Parameter | Value |"
             echo "|---|---|"
             echo "| Image | ${IMAGE} |"
-            echo "| Image Tag | ${TAG} |"
-            echo "| Commit | ${GITHUB_SHA} |"
-            echo "| Branch | ${GITHUB_REF_NAME} |"
-            echo "| Target GPU | NVIDIA L40S |"
+            echo "| Tag | ${TAG} |"
+            echo "| GPU | NVIDIA L40S |"
             echo "| CUDA Architecture | SM 89 |"
             echo "| Gateway Port | 8001 |"
-            echo "| Health Endpoint | /ready |"
+            echo "| Security Passed | ${SECURITY} |"
             echo "| Job Status | ${{ job.status }} |"
             echo ""
-            echo "GPU inference validation is required on Yotta Shakti."
+            echo "GPU runtime validation is required on Yotta Shakti."
           } >> "$GITHUB_STEP_SUMMARY"
