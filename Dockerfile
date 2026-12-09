@@ -12,13 +12,22 @@ ARG LLAMA_CPP_REF=79fb307792c43ed312ca512b27d16d77305c3a5f
 ARG CUDA_ARCHITECTURES=89
 ARG BUILD_JOBS=2
 
-RUN apt-get update && apt-get install -y --no-install-recommends \
-    git \
+RUN apt-get update \
+    && apt-get upgrade -y \
+    && apt-get install -y --no-install-recommends \
     ca-certificates \
-    build-essential \
-    ninja-build \
-    python3-pip \
-    pkg-config \
+    curl \
+    bash \
+    tini \
+    libgomp1 \
+    libstdc++6 \
+    libssl3 \
+    libffi8 \
+    libsqlite3-0 \
+    libbz2-1.0 \
+    liblzma5 \
+    zlib1g \
+    libreadline8 \
     && rm -rf /var/lib/apt/lists/*
 
 RUN pip3 install --no-cache-dir "cmake>=3.28,<4"
