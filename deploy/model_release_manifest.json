@@ -1,0 +1,15 @@
+{
+  "model_id": "uniguru-qwen2.5-7b-edu",
+  "release_id": "production-v002",
+  "hf_repo_id": "csshivamverma54/uniguru-qwen2.5-7b-multidomain-v002",
+  "hf_revision": "c49b4fd8591619c0dc071613cfa9cd66d3dbd62e",
+  "gguf_filename": "qwen25_multidomain_v002_q4_k_m.gguf",
+  "expected_size_bytes": 4683073632,
+  "sha256": "f40c4e50df8cf74b6408238a088091fca14fb7d01c88c31bbaeb9374471dffd5",
+  "quantization": "Q4_K_M",
+  "gguf_architecture": "qwen2",
+  "context_length": 4096,
+  "base_model": "Qwen/Qwen2.5-7B-Instruct",
+  "base_model_revision": "a09a35458c702b33eeacc393d103063234e8bc28",
+  "status": "approved"
+}
